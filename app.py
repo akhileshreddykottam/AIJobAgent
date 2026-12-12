@@ -1,10 +1,13 @@
 ﻿import html
 import re
+from urllib.parse import quote
+
 import streamlit as st
 import httpx
 from google.genai.errors import APIError
 
 from jobs import jobs, job_locations
+from job_details import job_details
 from matching import match_breakdown
 from ai_helper import generate_response
 
@@ -55,6 +58,33 @@ CUSTOM_CSS = """
 .job-meta { color: #64748b; margin: 0 0 .5rem; }
 .score { font-size: 2rem; font-weight: 700; text-align: right; line-height: 1; }
 .score small { display: block; font-size: .75rem; font-weight: 400; color: #64748b; }
+.section-title {
+    margin: 1.4rem 0 .5rem; padding-bottom: 4px; font-size: 1.05rem; font-weight: 700;
+    border-bottom: 2px solid rgba(74,144,217,.55);
+}
+.detail-card {
+    background: rgba(128,128,128,.12); border-radius: 8px;
+    padding: 10px 16px; line-height: 1.55;
+}
+.detail-card ul { margin: 0; padding-left: 1.2rem; }
+div:has(> [role="dialog"]) { width: 960px !important; max-width: 95vw !important; }
+[role="dialog"] { width: 100% !important; padding-bottom: 1.5rem !important; }
+.detail-card li { margin: 3px 0; }
+.contact-box {
+    margin-top: 1.6rem; padding: 14px 18px; border-radius: 10px; text-align: center;
+    background: rgba(74,144,217,.15); border: 1px solid rgba(74,144,217,.55);
+}
+.contact-label { font-size: .9rem; font-weight: 600; margin-bottom: 4px; }
+.contact-email { font-size: 1.2rem; font-weight: 700; color: #4a90d9 !important; text-decoration: underline; }
+@media (prefers-color-scheme: dark) {
+    .chip-ok { color: #4ade80; }
+    .chip-interest { color: #93c5fd; }
+    .chip-miss { color: #fca5a5; }
+    .chip-none, .job-meta, .score small { color: #94a3b8; }
+}
+@media (prefers-color-scheme: light) {
+    .contact-email { color: #1d4f7c !important; }
+}
 </style>
 """
 
@@ -204,6 +234,7 @@ def _ai_error_message(error):
 
     return f"AI analysis is unavailable: {detail} Local job results are still shown."
 
+""" All private functions end here. """
 
 st.set_page_config(page_title="AI Job Search Agent", page_icon="💼", layout="centered")
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
@@ -314,6 +345,7 @@ if search_clicked:
         results.sort(key=lambda result: result["score"], reverse=True)
 
         if not results:
+            st.session_state.pop("search_results", None)
             st.info("No matching jobs found. Try changing your skills or location.")
         else:
             top_results = results[:3]
@@ -329,14 +361,77 @@ if search_clicked:
                 analyses = [""] * len(top_results)
                 analysis_error = error
 
-            st.subheader(f"Top {len(top_results)} matches")
-            for result, analysis in zip(top_results, analyses):
-                job = result["job"]
-                with st.container(border=True):
-                    print_job_result(job, result["breakdown"])
+            st.session_state["search_results"] = {
+                "top": top_results,
+                "analyses": analyses,
+                "error": analysis_error,
+            }
 
-                    st.markdown("**🤖 AI Analysis**")
-                    if analysis_error is not None:
-                        st.warning(_ai_error_message(analysis_error))
-                    else:
-                        st.info(analysis or "AI analysis did not return a response.")
+
+@st.dialog("Job details", width="large")
+def show_job_details(index):
+    stored = st.session_state["search_results"]
+    result = stored["top"][index]
+    job = result["job"]
+    details = job_details(job)
+
+    st.markdown(f"## {html.escape(job['title'])}")
+    st.markdown(
+        f'<p class="job-meta">🏢 {html.escape(str(job.get("company", "Not specified")))}'
+        f' &nbsp;·&nbsp; 📍 {html.escape(", ".join(job_locations(job)) or "Not specified")}'
+        f' &nbsp;·&nbsp; 🎯 {result["score"]}% match</p>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="section-title">📝 About the role</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="detail-card">{html.escape(details["description"])}</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="section-title">✔️ Responsibilities</div>', unsafe_allow_html=True)
+    items = "".join(f"<li>{html.escape(item)}</li>" for item in details["responsibilities"])
+    st.markdown(f'<div class="detail-card"><ul>{items}</ul></div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="section-title">🛠️ Required skills</div>', unsafe_allow_html=True)
+    st.markdown(_chips(job.get("skills", []), "chip-interest"), unsafe_allow_html=True)
+
+    st.markdown('<div class="section-title">💡 Job interests</div>', unsafe_allow_html=True)
+    st.markdown(_chips(job.get("interests", []), "chip-interest"), unsafe_allow_html=True)
+
+    st.markdown('<div class="section-title">🎯 Your match</div>', unsafe_allow_html=True)
+    breakdown = result["breakdown"]
+    st.markdown(
+        f"✅ **Matched skills** &nbsp; {_chips(breakdown['matched_skills'], 'chip-ok')}<br>"
+        f"⚠️ **Missing skills** &nbsp; {_chips(breakdown['missing_skills'], 'chip-miss')}",
+        unsafe_allow_html=True,
+    )
+
+    email = html.escape(details["contact_email"])
+    subject = quote(f"Application: {job['title']}")
+    st.markdown(
+        '<div class="contact-box">'
+        '<div class="contact-label">📧 Send your application to</div>'
+        f'<a class="contact-email" href="mailto:{email}?subject={subject}">{email}</a>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+stored_results = st.session_state.get("search_results")
+if stored_results:
+    st.subheader(f"Top {len(stored_results['top'])} matches")
+    for index, (result, analysis) in enumerate(
+        zip(stored_results["top"], stored_results["analyses"])
+    ):
+        with st.container(border=True):
+            print_job_result(result["job"], result["breakdown"])
+
+            st.markdown("**🤖 AI Analysis**")
+            if stored_results["error"] is not None:
+                st.warning(_ai_error_message(stored_results["error"]))
+            else:
+                st.info(analysis or "AI analysis did not return a response.")
+
+            if st.button("📄 View job details", key=f"details_{index}", use_container_width=True):
+                show_job_details(index)
